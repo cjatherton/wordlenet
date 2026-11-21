@@ -50,7 +50,11 @@ SPLIT_WORDS = select_good_words(ALL_GUESSES, ANSWERS, n=500)
 # Action space = splitters + every answer. Order defines the action indices.
 GUESSES = list(SPLIT_WORDS)
 # Ensure every answer is also a valid action (so the agent can "say" the answer)
-for w in ANSWERS:
+# sorted(): ANSWERS is a set, whose iteration order is randomized per process
+# (hash randomization). Without it the action indices for these words would
+# differ between processes, so a checkpoint saved by one process would map
+# Q-values to the wrong words in another (train vs eval/play).
+for w in sorted(ANSWERS):
     if w not in GUESSES:
         GUESSES.append(w)
 

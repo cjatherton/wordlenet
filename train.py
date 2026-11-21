@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from wordlenet import WordleEnv, WordleQNet, ReplayBuffer, N_ACTIONS, pack_legal, unpack_legal
+from wordlenet import WordleEnv, WordleQNet, ReplayBuffer, N_ACTIONS, STATE_DIM, pack_legal, unpack_legal
 
 
 # ── defaults ─────────────────────────────────────────────────────────
@@ -35,9 +35,10 @@ DEFAULTS = dict(
 # ── helpers ──────────────────────────────────────────────────────────
 def act(state, eps, q_net, allowed):
     """Pick an action. `allowed` is a tensor of legal action indices
-    (the answers still consistent with the feedback). We never guess a word
-    already ruled out -- a legitimate Wordle rule that shrinks the effective
-    action space as the game progresses."""
+    (per env.legal_actions(): the answers still consistent with the
+    feedback, plus the splitter words mid-game; answers only on the final
+    guess). We never guess a word already ruled out -- a legitimate Wordle
+    rule that shrinks the effective action space as the game progresses."""
     if torch.rand(1).item() < eps:
         return int(allowed[torch.randint(len(allowed), (1,))].item())
     with torch.no_grad():
@@ -122,17 +123,30 @@ def main():
     print(f"Episodes: {args.episodes}  Batch: {args.batch_size}  LR: {args.lr}")
     print(f"Target sync: every {args.target_sync} steps  Reward clip: ±{args.reward_clip}")
 
-    q_net      = WordleQNet().to(device)
-    target_net = WordleQNet().to(device)
+    # Build the nets with the current dims; when resuming, infer them from
+    # the checkpoint's weights the same way eval.py/play.py do, so a legacy
+    # 184-d checkpoint can be resumed (with --no-splits) instead of dying
+    # with an opaque shape mismatch in load_state_dict.
+    state_dim, n_actions = STATE_DIM, N_ACTIONS
     if args.load:
         data = torch.load(args.load, map_location=device, weights_only=True)
         state_dict = data.get("state_dict", data) if isinstance(data, dict) else data
         ckpt_splits = bool(data.get("splits", False)) if isinstance(data, dict) else False
+        w = list(state_dict.values())
+        state_dim, n_actions = w[0].shape[1], w[-1].shape[0]
+        if n_actions != N_ACTIONS:
+            raise SystemExit(f"refusing to resume: checkpoint has {n_actions} "
+                              f"actions but the current word list defines {N_ACTIONS} "
+                              f"-- the word list changed, so action indices no longer match")
+        q_net = WordleQNet(state_dim=state_dim, n_actions=n_actions).to(device)
         q_net.load_state_dict(state_dict)
         if ckpt_splits != args.splits:
             raise SystemExit(f"refusing to resume: checkpoint splits={ckpt_splits} "
                              f"but this run uses splits={args.splits}")
-        print(f"Resumed from {args.load} (splits={ckpt_splits})")
+        print(f"Resumed from {args.load} (splits={ckpt_splits}, state {state_dim}d)")
+    else:
+        q_net = WordleQNet(state_dim=state_dim, n_actions=n_actions).to(device)
+    target_net = WordleQNet(state_dim=state_dim, n_actions=n_actions).to(device)
     target_net.load_state_dict(q_net.state_dict())
     target_net.eval()
 

@@ -77,6 +77,11 @@ def play_game(net, device, splits, cand_dist=True):
             env._splits = [w for w in env._splits
                            if WordleEnv._feedback(guess, w) == fb]
 
+        # Recompute the state from the updated knowledge -- the initial state
+        # is all zeros, so without this every guess after the first would be
+        # scored by the net on the pre-game state.
+        state = env._encode_state().to(device)
+
         tiles = " ".join(_TILES[c] for c in fb)
         print(f"          {tiles}   ({len(env._candidates)} candidates left)\n")
         if not env._candidates:
