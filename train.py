@@ -9,14 +9,15 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from wordlenet import WordleEnv, WordleQNet, ReplayBuffer, N_ACTIONS, word_to_idx
+from wordlenet import WordleEnv, WordleQNet, ReplayBuffer, N_ACTIONS, pack_legal, unpack_legal
 
 
 # ── defaults ─────────────────────────────────────────────────────────
 DEFAULTS = dict(
     episodes=100_000,
     lr=3e-4,            # was 1e-3  → 3× lower
-    batch_size=128,
+    batch_size=128,     # NOTE: 256 + 4 grad steps diverged (loss → 1e12);
+                       # 128 + 2 steps is the empirically stable recipe
     gamma=0.99,
     eps_start=1.0,
     eps_end=0.05,
@@ -26,7 +27,8 @@ DEFAULTS = dict(
     log_every=1000,
     save_every=10_000,
     save_path="wordle_dqn.pt",
-    reward_clip=30.0,   # clip per-step rewards to [-30, 30] (max win step ~17)
+    reward_clip=30.0,   # clip per-step rewards (max win step ~17)
+    grad_steps=2,       # gradient steps per episode (4 diverged, see above)
 )
 
 
@@ -47,7 +49,7 @@ def act(state, eps, q_net, allowed):
         return q.argmax(dim=1).item()
 
 
-def train_step(s, a, r, s2, done_mask, q_net, target_net,
+def train_step(s, a, r, s2, done_mask, mask_words, q_net, target_net,
                optimizer, gamma, criterion, reward_clip):
 
     # clip rewards to prevent Q-value explosion
@@ -59,7 +61,16 @@ def train_step(s, a, r, s2, done_mask, q_net, target_net,
         # Double DQN:
         #   online net  → picks the best next action
         #   target net  → evaluates that action's Q-value
-        best_a  = q_net(s2).argmax(dim=1)
+        #
+        # The argmax is restricted to the actions that were LEGAL at s2
+        # (the mask the policy itself operates under). An unmasked argmax
+        # picks high-Q actions that are illegal at s2 — with the splitter
+        # words live, their Q-values are real and often maximal — and
+        # inflates every target that uses them → Q-value divergence
+        # (observed: loss → 1e12 while win rate dropped).
+        legal = unpack_legal(mask_words)                      # [B, N_ACTIONS]
+        q_sel = q_net(s2).masked_fill(~legal, float("-inf"))
+        best_a  = q_sel.argmax(dim=1)
         q_next  = target_net(s2)[torch.arange(s2.size(0), device=s2.device), best_a]
         targets = r + gamma * q_next * (1.0 - done_mask)
 
@@ -71,8 +82,10 @@ def train_step(s, a, r, s2, done_mask, q_net, target_net,
     return loss.item()
 
 
-def save_model(q_net, path):
-    torch.save(q_net.state_dict(), path)
+def save_model(q_net, path, splits):
+    # Save the mask mode alongside the weights so eval/play use the same
+    # legal-action set the policy was trained with.
+    torch.save({"state_dict": q_net.state_dict(), "splits": splits}, path)
     print(f"  saved → {path}")
 
 
@@ -92,26 +105,44 @@ def main():
     p.add_argument("--save-every",  type=int,   default=DEFAULTS["save_every"],  dest="save_every")
     p.add_argument("--save-path",   type=str,   default=DEFAULTS["save_path"],   dest="save_path")
     p.add_argument("--reward-clip", type=float, default=DEFAULTS["reward_clip"], dest="reward_clip")
+    p.add_argument("--grad-steps",  type=int,   default=DEFAULTS["grad_steps"], dest="grad_steps")
+    p.add_argument("--load",        type=str,   default=None,
+                   help="resume training from a checkpoint (both nets)")
+    p.add_argument("--wd",          type=float, default=0.0, dest="wd",
+                   help="AdamW weight decay (0.0 = plain Adam; the stable recipe)")
+    p.add_argument("--no-splits",   action="store_true",
+                   help="disable splitter words in the legal-action mask "
+                        "(old candidates-only behavior, for A/B runs)")
     args = p.parse_args()
+    args.splits = not args.no_splits
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device:  {device}")
-    print(f"Actions: {N_ACTIONS}")
+    print(f"Actions: {N_ACTIONS}  Splits: {'on' if args.splits else 'off'}")
     print(f"Episodes: {args.episodes}  Batch: {args.batch_size}  LR: {args.lr}")
     print(f"Target sync: every {args.target_sync} steps  Reward clip: ±{args.reward_clip}")
 
     q_net      = WordleQNet().to(device)
     target_net = WordleQNet().to(device)
+    if args.load:
+        data = torch.load(args.load, map_location=device, weights_only=True)
+        state_dict = data.get("state_dict", data) if isinstance(data, dict) else data
+        ckpt_splits = bool(data.get("splits", False)) if isinstance(data, dict) else False
+        q_net.load_state_dict(state_dict)
+        if ckpt_splits != args.splits:
+            raise SystemExit(f"refusing to resume: checkpoint splits={ckpt_splits} "
+                             f"but this run uses splits={args.splits}")
+        print(f"Resumed from {args.load} (splits={ckpt_splits})")
     target_net.load_state_dict(q_net.state_dict())
     target_net.eval()
 
     n_params = sum(x.numel() for x in q_net.parameters())
     print(f"Params:  {n_params:,}")
 
-    optimizer = optim.Adam(q_net.parameters(), lr=args.lr)
+    optimizer = optim.AdamW(q_net.parameters(), lr=args.lr, weight_decay=args.wd)
     criterion = nn.SmoothL1Loss()
     buffer    = ReplayBuffer()
-    env       = WordleEnv()
+    env       = WordleEnv(splits=args.splits)
 
     eps = args.eps_start
     step_ct = 0
@@ -124,12 +155,14 @@ def main():
         ep_reward = 0.0
 
         while not done:
-            allowed = torch.tensor([word_to_idx[w] for w in env._candidates],
+            allowed = torch.tensor(env.legal_actions(),
                                    dtype=torch.long, device=device)
             action = act(state, eps, q_net, allowed)
             s2, r, done = env.step(action)
             s2 = s2.to(device)
-            buffer.push(state, action, r, s2, float(done))
+            # mask of actions legal at s2, for the masked target argmax
+            buffer.push(state, action, r, s2, float(done),
+                        pack_legal(env.legal_actions()))
             state = s2
             ep_reward += r
 
@@ -138,13 +171,14 @@ def main():
         if len(recent_rewards) > 2000:
             recent_rewards.pop(0)
 
-        # learn (2 gradient steps per episode for faster convergence)
+        # learn (several gradient steps per episode for faster convergence)
         if len(buffer) >= args.buffer_min:
-            for _ in range(2):
-                s, a, r, s2, d = buffer.sample(args.batch_size)
+            for _ in range(args.grad_steps):
+                s, a, r, s2, d, m = buffer.sample(args.batch_size)
                 s  = s.to(device); s2 = s2.to(device)
                 a  = a.to(device); r  = r.to(device); d = d.to(device)
-                loss = train_step(s, a, r, s2, d, q_net, target_net,
+                m  = m.to(device)
+                loss = train_step(s, a, r, s2, d, m, q_net, target_net,
                                   optimizer, args.gamma, criterion, args.reward_clip)
                 step_ct += 1
             if step_ct % args.target_sync == 0:
@@ -161,9 +195,9 @@ def main():
 
         # checkpoint
         if ep % args.save_every == 0:
-            save_model(q_net, args.save_path)
+            save_model(q_net, args.save_path, args.splits)
 
-    save_model(q_net, args.save_path)
+    save_model(q_net, args.save_path, args.splits)
     print("Done.")
 
 

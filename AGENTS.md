@@ -4,7 +4,7 @@ DQN agent for Wordle. Plain Python, no package/manifest, no tests, no CI. Only d
 
 ## Layout
 
-- `wordlenet.py` — `WordleEnv` (gym-like `reset`/`step`), `WordleQNet`, `ReplayBuffer`. All shared state lives here.
+- `wordlenet.py` — `WordleEnv` (gym-like `reset`/`step`, `legal_actions()`), `WordleQNet`, `ReplayBuffer`, plus `SPLIT_WORDS`. All shared state lives here.
 - `train.py` — Double DQN training loop, all knobs are argparse flags with defaults.
 - `eval.py` — plays games against a checkpoint and prints win stats.
 - `play.py` — interactive: agent picks guesses, user reports real-game feedback.
@@ -15,8 +15,13 @@ DQN agent for Wordle. Plain Python, no package/manifest, no tests, no CI. Only d
 ```bash
 python train.py                      # full run: 100k episodes, saves every 10k
 python train.py --episodes 500       # quick smoke run
+python train.py --no-splits          # A/B: old candidates-only mask
+python train.py --load wordle_dqn.pt --eps-start 0.02 --eps-end 0.02
+                                     # continue training from a checkpoint at
+                                     # low exploration (refuses on splits mismatch)
 python eval.py                       # 500 games vs wordle_dqn.pt
-python eval.py --games 100 --verbose
+python eval.py --games 100 --seed 7  # --seed makes runs reproducible
+python eval.py --no-splits           # force the old mask (warns on mismatch)
 python play.py                       # play a real game, type feedback as g/y/b
 ```
 
@@ -27,8 +32,12 @@ No codegen, lint, or test steps.
 ## Non-obvious facts
 
 - Action space is **not** the full guess list: ~500 words picked by letter-frequency score + every answer appended, so `N_ACTIONS = 2,721`. `idx_to_word` / `word_to_idx` map action index ↔ word; deterministic, so train/eval stay consistent. Changing word selection invalidates `wordle_dqn.pt` (action indices shift).
-- **Action masking (key to it working):** both `train.py` and `eval.py` restrict the legal actions to the answers still consistent with the feedback seen so far (`env._candidates`). The env maintains `_candidates` incrementally (each guess filters by its own feedback). This is a legitimate Wordle rule (never guess a word already ruled out) and shrinks the effective action space as the game narrows — a random policy over candidates already wins ~98%.
-- State vector is 184 floats (`STATE_DIM`): 5×26 position-locked letters (green) + 26 in-word letters (green/yellow) + 26 absent letters + 1 log-scaled surviving-candidate count + 1 guesses remaining. It encodes *what the agent knows*, not the raw guess history.
-- Checkpoint is `wordle_dqn.pt` in the repo root (argparse `--save-path` / eval `--ckpt` to override). It's a `state_dict` only — reload into a fresh `WordleQNet()`.
-- Training defaults are tuned for stability (lr 3e-4, target sync every 2000 steps, reward clipped to ±30, 2 grad steps/episode). Don't "simplify" lr / target-sync back to the old values noted in comments.
-- Reward: per step = `log(candidate_count_before / candidate_count_after) − 0.1` (information gain — rewards narrowing the candidate set), plus a dominant terminal **+15 win / −15 loss**. Win = last feedback all 2s within 6 guesses. This design is what gets the shipped checkpoint to ~95%+ wins (measured 99/100) — don't "simplify" it.
+- **Action masking (key to it working):** `train.py` / `eval.py` / `play.py` restrict legal actions via `env.legal_actions()`: mid-game, the legal set is the answers still consistent with the feedback (`env._candidates`) **plus the splitter words** — the ~500 high-frequency `SPLIT_WORDS` (406 of them non-answers) still consistent with the feedback. These are legal Wordle guesses played purely for information (e.g. guessing `freak` to disambiguate `creak`/`break`). On the **final guess only candidates are legal** — a non-answer can never be the hidden word. The env maintains `_candidates` and `_splits` incrementally (each guess filters both by its own feedback). `--no-splits` restores the old candidates-only mask for A/B runs. A random policy over candidates already wins ~98%; splitters + retrained Q-values are what push past the endgame ties.
+- **The Double-DQN target argmax is masked too (critical, don't remove):** the target's `argmax` over next actions is restricted to the actions legal at `s2`. The buffer stores each `s2` mask bit-packed (`pack_legal`/`unpack_legal`, 341 B/transition) and `train_step` applies it before the argmax. With an *unmasked* argmax the targets inflate (they evaluate high-Q actions that are illegal at `s2`) and the Q-values diverge exponentially — measured loss 55k @ 30k eps with the mask on, ~0.2 with it fixed; it also *lowered* win rate.
+- **Seeded evals are only comparable within a process unless the word order is fixed:** `WordleEnv.reset()` draws the hidden word with `random.choice(sorted(ANSWERS))`. The sort matters — `ANSWERS` is a set and set iteration order is randomized per process (hash randomization), so without it two processes with the same `--seed` play *different* games.
+- Current performance (Nov 2026): shipped `wordle_dqn.pt` = 200k-episode run with splitters + masked target + endgame features: **98.55% wins, 4.03 avg guesses** over two fixed 5,000-game seeds, vs 98.2% / 4.17 for the legacy candidates-only model (kept in `wordle_dqn_backup_98pct.pt`). Remaining loss mode: the model enters the **final guess with 2–4 candidates that differ in one position** (e.g. `poker/joker/foyer/boxer`, `stole/stove/stone`) — often only resolvable by guessing family members, and too late in the game to do so with slack. Under the uniform answer prior, a final state with K candidates is worth exactly 1/K, so the only lever left is arriving earlier with fewer candidates (mid-game information gathering); losses per risky endgame are already at the 1/K floor.
+- **Do not continue-train past ~200k episodes from a converged checkpoint:** a 200k-episode continuation (ε≤0.02) measurably *regressed* the model (98.55% → 97.8%) even though the loss kept falling — the buffer overfills with the policy's own endgame states and the net overfits them. Train fresh from init instead.
+- State vector is 314 floats (`STATE_DIM`): 5×26 position-locked letters (green) + 26 in-word letters (green/yellow) + 26 absent letters + 1 log-scaled surviving-candidate count + 1 guesses remaining + **5×26 per-position letter distribution over the surviving candidates** (endgame feature — the green/yellow/absent flags alone can't distinguish e.g. `{poker, joker, foyer, boxer}` from other states; this block is zero when >128 candidates remain, both for speed and to mark "not in endgame"). It encodes *what the agent knows*, not the raw guess history. `WordleEnv(cand_dist=False)` restores the old 184-d state for evaluating legacy checkpoints; `eval.py`/`play.py` infer the width from the checkpoint and match the env to it.
+- Checkpoint is `wordle_dqn.pt` in the repo root (argparse `--save-path` / eval `--ckpt` to override). Format: `{"state_dict": …, "splits": bool}` — the `splits` flag records which mask the policy was trained with; `eval.py`/`play.py` pick it up automatically and warn if you force a different one. Bare `state_dict` files are legacy checkpoints (always candidates-only) and still load.
+- Training defaults are tuned for stability (lr 3e-4, Adam, target sync every 2000 steps, reward clipped to ±30, 2 grad steps/episode, batch 128). Don't "simplify" lr / target-sync back to the old values noted in comments. **Do not** raise batch to 256 / grad steps to 4 / AdamW wd 1e-4: those settings were tested and the Q-values diverged (loss → 1e12) even without the splitter mask.
+- Reward: per step = `log(candidate_count_before / candidate_count_after) − 0.1` (information gain — rewards narrowing the candidate set), plus a dominant terminal **+15 win / −15 loss**. Win = last feedback all 2s within 6 guesses. A 2× info-gain weight was tried and rejected (Q-value divergence, and a worse policy — see the note in `wordlenet.py`).
