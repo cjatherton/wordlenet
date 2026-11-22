@@ -67,7 +67,7 @@ N_ACTIONS     = len(GUESSES)
 # Legal-action mask packing, for the replay buffer.
 # The Double-DQN target must argmax only over the actions that were legal at
 # s2; the buffer stores that mask bit-packed as ceil(N_ACTIONS / 8) uint8s
-# (~341 bytes per transition).
+# (~349 bytes per transition).
 _MASK_WORDS  = (N_ACTIONS + 7) // 8
 _MASK_WEIGHTS = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.uint8)
 
